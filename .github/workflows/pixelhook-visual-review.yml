@@ -1,0 +1,134 @@
+name: Pixelhook visual review
+
+on:
+  # No `paths` here: use the ones below. GitHub would start no workflow, and a required check would wait forever.
+  pull_request:
+    # `edited` is for a new base branch. Other edits, such as of the title, build nothing.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  push:
+    branches: [main]
+  # Only used with a merge queue.
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixelhook-visual-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+env:
+  # Each Storybook is a project in Pixelhook. "paths" is optional: a pull request that changes nothing in them skips
+  # that Storybook, and its check passes. List everything the stories depend on, such as shared packages and the
+  # lockfile. An empty list builds on every pull request.
+  PROJECTS: |
+    [
+      {
+        "id": "prj_21d0ae6dd34306cf044e",
+        "name": "Default Project",
+        "build": "npx storybook build",
+        "output": "storybook-static",
+        "paths": []
+      }
+    ]
+
+jobs:
+  # Asks Pixelhook what to build. The checks of all other projects pass.
+  plan:
+    # Skips drafts, forks (GitHub gives them no identity token), and edits that keep the base branch.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'edited' || github.event.changes.base))
+    runs-on: ubuntu-latest
+    permissions:
+      # Lets the job prove to Pixelhook which repository, branch and pull request it runs for. Gives no access to anything.
+      id-token: write
+    outputs:
+      projects: ${{ steps.plan.outputs.projects }}
+    steps:
+      - name: Ask Pixelhook what to build
+        id: plan
+        env:
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -o pipefail
+          identity=$(curl --silent --show-error --fail --retry 3 \
+            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=pixelhook-visual-review" | jq -r .value)
+          echo "::add-mask::$identity"
+          jq '{projects: map({id, paths: (.paths // [])})}' <<< "$PROJECTS" > request.json
+          curl --silent --show-error --fail-with-body --retry 5 --output plan.json \
+            --header "X-Pixelhook-GitHub-Identity: $identity" \
+            --header "Content-Type: application/json" \
+            --data @request.json \
+            --url-query "commit=$COMMIT" \
+            "https://pixelhook.dev/api/v1/visual-reviews/plan" || { cat plan.json; exit 1; }
+          projects=$(jq -c --slurpfile plan plan.json 'map(select(.id | IN($plan[0].build[])))' <<< "$PROJECTS")
+          echo "projects=$projects" >> "$GITHUB_OUTPUT"
+          echo "To build: $(jq -r 'map(.name) | join(", ")' <<< "$projects")" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.projects != '[]'
+    name: Build ${{ matrix.project.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.plan.outputs.projects) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: ${{ matrix.project.build }}
+      - run: tar -czf storybook.tar.gz -C "$OUTPUT" .
+        env:
+          OUTPUT: ${{ matrix.project.output }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: storybook-${{ matrix.project.id }}
+          path: storybook.tar.gz
+          retention-days: 1
+
+  upload:
+    needs: [plan, build]
+    # Also after a failed build, which holds back only its own project.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.projects != '[]' }}
+    name: Upload ${{ matrix.project.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        project: ${{ fromJSON(needs.plan.outputs.projects) }}
+    permissions:
+      # Lets the job prove to Pixelhook which repository, branch and pull request it runs for. Gives no access to anything.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: storybook-${{ matrix.project.id }}
+      - name: Upload to Pixelhook
+        env:
+          PROJECT: ${{ matrix.project.id }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -o pipefail
+          identity=$(curl --silent --show-error --fail --retry 3 \
+            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=pixelhook-visual-review" | jq -r .value)
+          echo "::add-mask::$identity"
+          curl --silent --show-error --fail-with-body --retry 5 --output build.json \
+            --header "X-Pixelhook-GitHub-Identity: $identity" \
+            --header "Content-Type: application/gzip" \
+            --data-binary @storybook.tar.gz \
+            --url-query "projectId=$PROJECT" \
+            --url-query "commit=$COMMIT" \
+            "https://pixelhook.dev/api/v1/visual-reviews/builds" || { cat build.json; exit 1; }
+          echo "Visual review: $(jq -r .reviewUrl build.json)" | tee -a "$GITHUB_STEP_SUMMARY"

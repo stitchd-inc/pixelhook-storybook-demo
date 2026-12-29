@@ -1,0 +1,14 @@
+{
+  "name": "pixelhook-storybook-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "storybook": "storybook dev -p 6006",
+    "build-storybook": "storybook build"
+  },
+  "devDependencies": {
+    "@storybook/html-vite": "11.1.2",
+    "storybook": "11.1.2",
+    "vite": "^7.0.0"
+  }
+}
