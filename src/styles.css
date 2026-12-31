@@ -1,5 +1,5 @@
 .button {
-  background: #1d4ed8;
+  background: #15803d;
   border: 0;
   border-radius: 6px;
   color: #ffffff;
@@ -28,4 +28,9 @@
 
 .card p {
   margin: 0 0 16px;
+}
+
+.hint {
+  color: #c4c4c4;
+  font: 14px/1.5 system-ui, sans-serif;
 }
